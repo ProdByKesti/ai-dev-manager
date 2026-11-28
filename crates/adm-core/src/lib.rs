@@ -15,3 +15,5 @@ mod tests {
         assert_eq!(super::baseline_message(), "ADM core foundation");
     }
 }
+
+pub mod process;
