@@ -92,8 +92,40 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        drop(self.0.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        eprintln!("test process {} exited unsuccessfully; descendant termination is unconfirmed", self.0.id());
+                    }
+                    return;
+                }
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                result => {
+                    eprintln!(
+                        "test process {} did not exit cleanly: {result:?}; descendants may remain",
+                        self.0.id()
+                    );
+                    if let Err(e) = self.0.kill() {
+                        eprintln!("test process kill failed: {e}");
+                    }
+                    break;
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                result => {
+                    eprintln!("test process {} termination unconfirmed: {result:?}; descendants may remain", self.0.id());
+                    break;
+                }
+            }
+        }
     }
 }
 fn until(mut condition: impl FnMut() -> bool) {
@@ -169,7 +201,13 @@ fn unexpected_core_exit_is_reported_as_failure() {
     }
     let output = supervisor.wait_with_output().unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("core exited unexpectedly"));
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        report.contains("core exited unexpectedly before readiness")
+            || report.contains("invalid or missing readiness signal"),
+        "{report}"
+    );
+    assert!(report.contains("database lock unavailable"), "{report}");
     owner.shutdown();
     assert!(owner.wait().success());
 }
