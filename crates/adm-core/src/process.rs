@@ -117,6 +117,7 @@ fn readiness_reader(output: impl io::Read + Send + 'static) -> mpsc::Receiver<bo
 fn await_readiness(
     child: &mut std::process::Child,
     ready: mpsc::Receiver<bool>,
+    pipe: &mut Option<std::process::ChildStdin>,
     timeout: Duration,
 ) -> Result<()> {
     let deadline = Instant::now() + timeout;
@@ -126,20 +127,23 @@ fn await_readiness(
                 return Err(format!("core exited unexpectedly before readiness: {status}").into())
             }
             Err(e) => {
-                return Err(format!("startup monitoring failed: {e}; {}", cleanup(child)).into())
+                drop(pipe.take());
+                return Err(format!("startup monitoring failed: {e}; {}", cleanup(child)).into());
             }
             Ok(None) => {}
         }
         match ready.try_recv() {
             Ok(true) => return Ok(()),
             Ok(false) | Err(mpsc::TryRecvError::Disconnected) => {
+                drop(pipe.take());
                 return Err(
                     format!("invalid or missing readiness signal; {}", cleanup(child)).into(),
-                )
+                );
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if Instant::now() >= deadline {
+            drop(pipe.take());
             return Err(format!("core startup timed out; {}", cleanup(child)).into());
         }
         thread::sleep(POLL);
@@ -155,16 +159,20 @@ pub fn supervise(database: &Path) -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let mut pipe = match child.stdin.take() {
+    let pipe = match child.stdin.take() {
         Some(pipe) => pipe,
         None => return Err(format!("child stdin unavailable; {}", cleanup(&mut child)).into()),
     };
     let output = match child.stdout.take() {
         Some(output) => output,
-        None => return Err(format!("child stdout unavailable; {}", cleanup(&mut child)).into()),
+        None => {
+            drop(pipe);
+            return Err(format!("child stdout unavailable; {}", cleanup(&mut child)).into());
+        }
     };
     let ready = readiness_reader(output);
-    await_readiness(&mut child, ready, START_TIMEOUT)?;
+    let mut pipe = Some(pipe);
+    await_readiness(&mut child, ready, &mut pipe, START_TIMEOUT)?;
     eprintln!("supervisor: ready");
     let input = shutdown_reader();
     let mut stopping = false;
@@ -193,14 +201,18 @@ pub fn supervise(database: &Path) -> Result<()> {
                     stopping = true;
                     shutdown_deadline = Some(Instant::now() + Duration::from_secs(10));
                     eprintln!("supervisor: stopping");
-                    let write = pipe.write_all(b"shutdown\n");
-                    if let Err(e) = signal.and(write) {
+                    if let Err(e) = signal {
+                        drop(pipe.take());
                         return Err(format!(
                             "shutdown channel failed: {e}; {}",
                             cleanup(&mut child)
                         )
                         .into());
                     }
+                    let mut control = pipe.take().expect("shutdown pipe available");
+                    thread::spawn(move || {
+                        let _ = control.write_all(b"shutdown\n");
+                    });
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Err(format!("shutdown reader failed; {}", cleanup(&mut child)).into());
@@ -301,9 +313,14 @@ mod readiness_tests {
         let mut child = fixture("wait");
         let (_sender, receiver) = mpsc::channel();
         let start = Instant::now();
-        let error = await_readiness(&mut child.0, receiver, Duration::from_millis(300))
-            .unwrap_err()
-            .to_string();
+        let error = await_readiness(
+            &mut child.0,
+            receiver,
+            &mut None,
+            Duration::from_millis(300),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(error.contains("startup timed out"));
         assert!(error.contains("core terminated"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(8));
@@ -314,7 +331,7 @@ mod readiness_tests {
     fn early_subprocess_exit_is_a_startup_failure() {
         let mut child = fixture("exit");
         let (_sender, receiver) = mpsc::channel();
-        let error = await_readiness(&mut child.0, receiver, Duration::from_secs(5))
+        let error = await_readiness(&mut child.0, receiver, &mut None, Duration::from_secs(5))
             .unwrap_err()
             .to_string();
         assert!(
@@ -330,7 +347,7 @@ mod readiness_tests {
         let (sender, receiver) = mpsc::channel();
         sender.send(false).unwrap();
         let start = Instant::now();
-        let error = await_readiness(&mut child.0, receiver, Duration::from_secs(5))
+        let error = await_readiness(&mut child.0, receiver, &mut None, Duration::from_secs(5))
             .unwrap_err()
             .to_string();
         assert!(error.contains("invalid or missing readiness"), "{error}");

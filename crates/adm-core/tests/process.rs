@@ -1,7 +1,7 @@
 use adm_core::{domain::ProjectId, storage::Storage};
 use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
@@ -82,12 +82,10 @@ impl Process {
         }
     }
     fn shutdown(&mut self) {
-        self.0
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(b"shutdown\n")
-            .unwrap();
+        let mut input = self.0.stdin.take().unwrap();
+        thread::spawn(move || {
+            let _ = input.write_all(b"shutdown\n");
+        });
     }
 }
 impl Drop for Process {
@@ -190,18 +188,29 @@ fn unexpected_core_exit_is_reported_as_failure() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut stderr = supervisor.stderr.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut report = String::new();
+        let result = stderr.read_to_string(&mut report);
+        let _ = sender.send((result, report));
+    });
     let deadline = Instant::now() + LIMIT;
     while supervisor.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
-            let _ = supervisor.kill();
-            let _ = supervisor.wait();
-            panic!("supervisor did not report failure");
+            let mut bounded = Process(supervisor);
+            drop(bounded.0.stdin.take());
+            let _ = bounded.0.kill();
+            drop(bounded);
+            panic!("supervisor timed out; descendant termination may be unconfirmed");
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let output = supervisor.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!supervisor.try_wait().unwrap().unwrap().success());
+    let (read, report) = receiver
+        .recv_timeout(LIMIT)
+        .expect("stderr remained open; descendant termination unconfirmed");
+    read.unwrap();
     assert!(
         report.contains("core exited unexpectedly before readiness")
             || report.contains("invalid or missing readiness signal"),
