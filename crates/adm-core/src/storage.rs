@@ -5,7 +5,7 @@ use sqlx::{
     error::ErrorKind,
     migrate::{MigrateError, Migration, MigrationType, Migrator},
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-    Row, SqlSafeStr, SqlitePool,
+    Row, SqlSafeStr, SqliteConnection, SqlitePool,
 };
 
 use crate::domain::{ProjectId, Task, TaskId, TaskState};
@@ -53,18 +53,106 @@ fn db_error(error: sqlx::Error) -> StorageError {
 }
 
 fn migrator() -> Migrator {
-    Migrator::with_migrations(vec![Migration::new(
-        1,
-        "foundation".into(),
-        MigrationType::Simple,
-        include_str!("../migrations/0001_foundation.sql").into_sql_str(),
-        false,
-    )])
+    Migrator::with_migrations(vec![
+        Migration::new(
+            1,
+            "foundation".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0001_foundation.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            2,
+            "event outbox".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0002_event_outbox.sql").into_sql_str(),
+            false,
+        ),
+    ])
+}
+
+async fn append_event(
+    connection: &mut SqliteConnection,
+    kind: &'static str,
+    subject: String,
+) -> Result<(), StorageError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let row = sqlx::query("INSERT INTO event_log (event_id, kind, subject_id) VALUES (?, ?, ?)")
+        .bind(id)
+        .bind(kind)
+        .bind(subject)
+        .execute(&mut *connection)
+        .await
+        .map_err(db_error)?;
+    sqlx::query("INSERT INTO outbox (event_sequence) VALUES (?)")
+        .bind(row.last_insert_rowid())
+        .execute(&mut *connection)
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 /// Owns the pool; callers cannot access or change its connection settings.
 pub struct Storage {
     pool: SqlitePool,
+}
+
+/// Identifies one local consumer. Its progress is persisted independently.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConsumerId(String);
+
+impl ConsumerId {
+    pub fn new(value: String) -> Result<Self, StorageError> {
+        if value.trim().is_empty() {
+            return Err(StorageError::Validation("blank consumer ID".into()));
+        }
+        Ok(Self(value))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EventSubject {
+    ProjectCreated(ProjectId),
+    TaskCreated(TaskId),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredEvent {
+    pub sequence: i64,
+    pub id: uuid::Uuid,
+    pub subject: EventSubject,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessOutcome {
+    Applied,
+    AlreadyProcessed,
+}
+
+fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageError> {
+    let sequence: i64 = row.try_get("sequence").map_err(db_error)?;
+    let raw_id: String = row.try_get("event_id").map_err(db_error)?;
+    let id = uuid::Uuid::parse_str(&raw_id)
+        .map_err(|_| StorageError::Validation("invalid event ID".into()))?;
+    if id.is_nil() || sequence <= 0 {
+        return Err(StorageError::Validation("invalid event identity".into()));
+    }
+    let kind: String = row.try_get("kind").map_err(db_error)?;
+    let subject: String = row.try_get("subject_id").map_err(db_error)?;
+    let subject = match kind.as_str() {
+        "project_created" => EventSubject::ProjectCreated(subject.parse().map_err(
+            |e: crate::domain::ValidationError| StorageError::Validation(e.to_string()),
+        )?),
+        "task_created" => EventSubject::TaskCreated(subject.parse().map_err(
+            |e: crate::domain::ValidationError| StorageError::Validation(e.to_string()),
+        )?),
+        _ => return Err(StorageError::Validation("unknown event kind".into())),
+    };
+    Ok(StoredEvent {
+        sequence,
+        id,
+        subject,
+    })
 }
 
 impl Storage {
@@ -94,6 +182,79 @@ impl Storage {
         self.pool.close().await;
     }
 
+    /// Read events in persistent sequence order, including events not yet processed.
+    pub async fn events(&self) -> Result<Vec<StoredEvent>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT sequence, event_id, kind, subject_id FROM event_log ORDER BY sequence",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        rows.iter().map(decode_event).collect()
+    }
+
+    /// A local, persistent processing effect for this minimal consumer.
+    pub async fn consumer_effect_count(&self, consumer: &ConsumerId) -> Result<i64, StorageError> {
+        let count: Option<i64> =
+            sqlx::query_scalar("SELECT effect_count FROM consumer_progress WHERE consumer_id = ?")
+                .bind(&consumer.0)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        Ok(count.unwrap_or(0))
+    }
+
+    /// Applies only the next event for this consumer. A replay is a no-op.
+    pub async fn process_event(
+        &self,
+        consumer: &ConsumerId,
+        event_id: uuid::Uuid,
+    ) -> Result<ProcessOutcome, StorageError> {
+        if event_id.is_nil() {
+            return Err(StorageError::Validation("nil event ID".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let result: Result<ProcessOutcome, StorageError> = async {
+            sqlx::query("INSERT INTO consumer_progress (consumer_id) VALUES (?) ON CONFLICT(consumer_id) DO NOTHING")
+                .bind(&consumer.0).execute(&mut *tx).await.map_err(db_error)?;
+            let row = sqlx::query("SELECT sequence, event_id, kind, subject_id FROM event_log WHERE event_id = ?")
+                .bind(event_id.to_string()).fetch_optional(&mut *tx).await.map_err(db_error)?
+                .ok_or_else(|| StorageError::Validation("unknown event".into()))?;
+            let event = decode_event(&row)?;
+            let processed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM consumer_processed WHERE consumer_id = ? AND event_sequence = ?")
+                .bind(&consumer.0).bind(event.sequence).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if processed != 0 { return Ok(ProcessOutcome::AlreadyProcessed); }
+            let last: i64 = sqlx::query_scalar("SELECT last_sequence FROM consumer_progress WHERE consumer_id = ?")
+                .bind(&consumer.0).fetch_one(&mut *tx).await.map_err(db_error)?;
+            let next: Option<i64> = sqlx::query_scalar("SELECT MIN(sequence) FROM event_log WHERE sequence > ?")
+                .bind(last).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if next != Some(event.sequence) { return Err(StorageError::Validation("event is not next in sequence".into())); }
+            let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
+                .bind(event.sequence).fetch_one(&mut *tx).await.map_err(db_error)?;
+            if queued != 1 { return Err(StorageError::Validation("next event is missing from outbox".into())); }
+            sqlx::query("UPDATE consumer_progress SET effect_count = effect_count + 1 WHERE consumer_id = ?")
+                .bind(&consumer.0).execute(&mut *tx).await.map_err(db_error)?;
+            sqlx::query("INSERT INTO consumer_processed (consumer_id, event_sequence) VALUES (?, ?)")
+                .bind(&consumer.0).bind(event.sequence).execute(&mut *tx).await.map_err(db_error)?;
+            sqlx::query("UPDATE consumer_progress SET last_sequence = ? WHERE consumer_id = ?")
+                .bind(event.sequence).bind(&consumer.0).execute(&mut *tx).await.map_err(db_error)?;
+            Ok(ProcessOutcome::Applied)
+        }.await;
+        match result {
+            Ok(value) => {
+                tx.commit().await.map_err(db_error)?;
+                Ok(value)
+            }
+            Err(cause) => match tx.rollback().await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            },
+        }
+    }
+
     /// Inserts a project reference and its tasks atomically.
     pub async fn insert_project_with_tasks(
         &self,
@@ -107,6 +268,7 @@ impl Storage {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
+            append_event(&mut tx, "project_created", project.to_string()).await?;
             for task in tasks {
                 let state = match task.state() {
                     TaskState::Open => "open",
@@ -120,6 +282,7 @@ impl Storage {
                     .execute(&mut *tx)
                     .await
                     .map_err(db_error)?;
+                append_event(&mut tx, "task_created", task.id().to_string()).await?;
             }
             Ok(())
         }
@@ -142,7 +305,7 @@ impl Storage {
             TaskState::Open => "open",
             TaskState::Completed => "completed",
         };
-        let result =
+        let result: Result<(), StorageError> = async {
             sqlx::query("INSERT INTO tasks (id, project_id, title, state) VALUES (?, ?, ?, ?)")
                 .bind(task.id().to_string())
                 .bind(task.project_id().to_string())
@@ -150,7 +313,11 @@ impl Storage {
                 .bind(state)
                 .execute(&mut *tx)
                 .await
-                .map_err(db_error);
+                .map_err(db_error)?;
+            append_event(&mut tx, "task_created", task.id().to_string()).await?;
+            Ok(())
+        }
+        .await;
         if let Err(cause) = result {
             return match tx.rollback().await {
                 Ok(()) => Err(cause),
@@ -197,6 +364,10 @@ impl Storage {
             .collect()
     }
 }
+
+#[cfg(test)]
+#[path = "event_tests.rs"]
+mod event_tests;
 
 #[cfg(test)]
 mod tests {
