@@ -1,0 +1,372 @@
+//! Core-owned SQLite storage; migrations are embedded in the executable.
+use std::{error::Error, fmt, path::Path};
+
+use sqlx::{
+    error::ErrorKind,
+    migrate::{MigrateError, Migration, MigrationType, Migrator},
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    Row, SqlSafeStr, SqlitePool,
+};
+
+use crate::domain::{ProjectId, Task, TaskId, TaskState};
+
+#[derive(Debug)]
+pub enum StorageError {
+    Constraint(sqlx::Error),
+    Migration(MigrateError),
+    Storage(sqlx::Error),
+    Validation(String),
+    /// The transaction's rollback failed; its outcome must be reconciled.
+    Rollback {
+        cause: Box<StorageError>,
+        rollback: sqlx::Error,
+    },
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Constraint(e) => write!(f, "constraint violation: {e}"),
+            Self::Migration(e) => write!(f, "migration failed: {e}"),
+            Self::Storage(e) => write!(f, "storage error: {e}"),
+            Self::Validation(e) => write!(f, "invalid stored value: {e}"),
+            Self::Rollback { cause, rollback } => write!(f, "{cause}; rollback failed: {rollback}"),
+        }
+    }
+}
+
+impl Error for StorageError {}
+
+fn db_error(error: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(ref db) = error {
+        if matches!(
+            db.kind(),
+            ErrorKind::UniqueViolation
+                | ErrorKind::ForeignKeyViolation
+                | ErrorKind::NotNullViolation
+                | ErrorKind::CheckViolation
+        ) {
+            return StorageError::Constraint(error);
+        }
+    }
+    StorageError::Storage(error)
+}
+
+fn migrator() -> Migrator {
+    Migrator::with_migrations(vec![Migration::new(
+        1,
+        "foundation".into(),
+        MigrationType::Simple,
+        include_str!("../migrations/0001_foundation.sql").into_sql_str(),
+        false,
+    )])
+}
+
+/// Owns the pool; callers cannot access or change its connection settings.
+pub struct Storage {
+    pool: SqlitePool,
+}
+
+impl Storage {
+    pub async fn open(path: &Path) -> Result<Self, StorageError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(db_error)?;
+        let storage = Self { pool };
+        storage.migrate().await?;
+        Ok(storage)
+    }
+
+    pub async fn migrate(&self) -> Result<(), StorageError> {
+        migrator()
+            .run(&self.pool)
+            .await
+            .map_err(StorageError::Migration)
+    }
+
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
+    /// Inserts a project reference and its tasks atomically.
+    pub async fn insert_project_with_tasks(
+        &self,
+        project: ProjectId,
+        tasks: &[Task],
+    ) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let result: Result<(), StorageError> = async {
+            sqlx::query("INSERT INTO projects (id) VALUES (?)")
+                .bind(project.to_string())
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            for task in tasks {
+                let state = match task.state() {
+                    TaskState::Open => "open",
+                    TaskState::Completed => "completed",
+                };
+                sqlx::query("INSERT INTO tasks (id, project_id, title, state) VALUES (?, ?, ?, ?)")
+                    .bind(task.id().to_string())
+                    .bind(task.project_id().to_string())
+                    .bind(task.title())
+                    .bind(state)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db_error)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(cause) = result {
+            return match tx.rollback().await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            };
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub async fn insert_task(&self, task: &Task) -> Result<(), StorageError> {
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let state = match task.state() {
+            TaskState::Open => "open",
+            TaskState::Completed => "completed",
+        };
+        let result =
+            sqlx::query("INSERT INTO tasks (id, project_id, title, state) VALUES (?, ?, ?, ?)")
+                .bind(task.id().to_string())
+                .bind(task.project_id().to_string())
+                .bind(task.title())
+                .bind(state)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error);
+        if let Err(cause) = result {
+            return match tx.rollback().await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            };
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub async fn tasks_for_project(&self, project: ProjectId) -> Result<Vec<Task>, StorageError> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, title, state FROM tasks WHERE project_id = ? ORDER BY id",
+        )
+        .bind(project.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let id: String = row.try_get("id").map_err(db_error)?;
+                let project: String = row.try_get("project_id").map_err(db_error)?;
+                let title: String = row.try_get("title").map_err(db_error)?;
+                let state: String = row.try_get("state").map_err(db_error)?;
+                let state = match state.as_str() {
+                    "open" => TaskState::Open,
+                    "completed" => TaskState::Completed,
+                    _ => return Err(StorageError::Validation("unknown task state".into())),
+                };
+                let id: TaskId = id.parse().map_err(|e: crate::domain::ValidationError| {
+                    StorageError::Validation(e.to_string())
+                })?;
+                let project: ProjectId =
+                    project
+                        .parse()
+                        .map_err(|e: crate::domain::ValidationError| {
+                            StorageError::Validation(e.to_string())
+                        })?;
+                Task::new(id, project, title, state)
+                    .map_err(|e| StorageError::Validation(e.to_string()))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TestDb {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TestDb {
+        fn new() -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("adm-storage-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            Self {
+                path: dir.join("test.sqlite"),
+                dir,
+            }
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    fn run(future: impl std::future::Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future);
+    }
+
+    fn make_task(project: ProjectId) -> Task {
+        Task::new(
+            TaskId::new(),
+            project,
+            "Synthetic task".into(),
+            TaskState::Open,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ac01_migrate_reopen_and_preserve_records() {
+        run(async {
+            let db = TestDb::new();
+            let project = ProjectId::new();
+            let task = make_task(project);
+            let storage = Storage::open(&db.path).await.unwrap();
+            storage
+                .insert_project_with_tasks(project, std::slice::from_ref(&task))
+                .await
+                .unwrap();
+            storage.migrate().await.unwrap();
+            storage.close().await;
+            let reopened = Storage::open(&db.path).await.unwrap();
+            assert_eq!(
+                reopened.tasks_for_project(project).await.unwrap(),
+                vec![task]
+            );
+            reopened.migrate().await.unwrap();
+            reopened.close().await;
+        });
+    }
+
+    #[test]
+    fn ac02_duplicate_ids_and_foreign_keys_after_reopen() {
+        run(async {
+            let db = TestDb::new();
+            let project = ProjectId::new();
+            let task = make_task(project);
+            let storage = Storage::open(&db.path).await.unwrap();
+            storage
+                .insert_project_with_tasks(project, std::slice::from_ref(&task))
+                .await
+                .unwrap();
+            assert!(matches!(
+                storage.insert_project_with_tasks(project, &[]).await,
+                Err(StorageError::Constraint(_))
+            ));
+            assert!(matches!(
+                storage.insert_task(&task).await,
+                Err(StorageError::Constraint(_))
+            ));
+            storage.close().await;
+            let storage = Storage::open(&db.path).await.unwrap();
+            let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+            assert_eq!(fk, 1);
+            assert!(matches!(
+                storage.insert_task(&make_task(ProjectId::new())).await,
+                Err(StorageError::Constraint(_))
+            ));
+            storage.close().await;
+        });
+    }
+
+    #[test]
+    fn ac02_failed_batch_rolls_back_project_and_tasks() {
+        run(async {
+            let db = TestDb::new();
+            let project = ProjectId::new();
+            let first = make_task(project);
+            let storage = Storage::open(&db.path).await.unwrap();
+            assert!(matches!(
+                storage
+                    .insert_project_with_tasks(project, &[first.clone(), first])
+                    .await,
+                Err(StorageError::Constraint(_))
+            ));
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+                .bind(project.to_string())
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 0);
+            assert!(storage.tasks_for_project(project).await.unwrap().is_empty());
+            storage.close().await;
+        });
+    }
+
+    #[test]
+    fn ac02_invalid_stored_ids_titles_and_states_are_rejected() {
+        run(async {
+            let db = TestDb::new();
+            let project = ProjectId::new();
+            let task = make_task(project);
+            let storage = Storage::open(&db.path).await.unwrap();
+            storage
+                .insert_project_with_tasks(project, std::slice::from_ref(&task))
+                .await
+                .unwrap();
+            sqlx::query("PRAGMA ignore_check_constraints = ON")
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE tasks SET id = 'invalid'")
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                storage.tasks_for_project(project).await,
+                Err(StorageError::Validation(_))
+            ));
+            sqlx::query("UPDATE tasks SET id = ?, title = '   '")
+                .bind(task.id().to_string())
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                storage.tasks_for_project(project).await,
+                Err(StorageError::Validation(_))
+            ));
+            sqlx::query("UPDATE tasks SET title = 'ok', state = 'invalid'")
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+            assert!(matches!(
+                storage.tasks_for_project(project).await,
+                Err(StorageError::Validation(_))
+            ));
+            storage.close().await;
+        });
+    }
+}

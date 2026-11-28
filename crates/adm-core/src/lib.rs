@@ -1,6 +1,7 @@
 //! Frontend-independent core foundation.
 
 pub mod domain;
+pub mod storage;
 
 /// Identifies the baseline process without claiming that services are running.
 pub fn baseline_message() -> &'static str {
