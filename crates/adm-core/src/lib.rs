@@ -1,4 +1,6 @@
-//! Frontend-independent core foundation. Domain types belong here when M01-03 is authorized.
+//! Frontend-independent core foundation.
+
+pub mod domain;
 
 /// Identifies the baseline process without claiming that services are running.
 pub fn baseline_message() -> &'static str {
