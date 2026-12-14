@@ -1,6 +1,7 @@
 //! Frontend-independent core foundation.
 
 pub mod domain;
+pub mod ipc;
 pub mod storage;
 
 /// Identifies the baseline process without claiming that services are running.

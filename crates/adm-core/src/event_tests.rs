@@ -18,6 +18,7 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_file_name("test.sqlite.lock"));
         let _ = std::fs::remove_dir(&self.dir);
     }
 }
@@ -39,7 +40,7 @@ fn consumer() -> ConsumerId {
 fn ac01_state_event_outbox_commit_atomically() {
     run(async {
         let db = TestDb::new();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         let project = ProjectId::new();
         let task = task(project);
         storage
@@ -58,7 +59,7 @@ fn ac01_state_event_outbox_commit_atomically() {
             .await
             .unwrap();
         assert_eq!(n, 2);
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -66,7 +67,7 @@ fn ac01_state_event_outbox_commit_atomically() {
 fn ac01_failure_after_writes_rolls_back_all_three() {
     run(async {
         let db = TestDb::new();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         let project = ProjectId::new();
         let item = task(project);
         assert!(storage
@@ -85,7 +86,7 @@ fn ac01_failure_after_writes_rolls_back_all_three() {
                 .unwrap();
             assert_eq!(n, 0);
         }
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -93,7 +94,7 @@ fn ac01_failure_after_writes_rolls_back_all_three() {
 fn ac01_single_task_write_also_enqueues_event() {
     run(async {
         let db = TestDb::new();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         let project = ProjectId::new();
         let item = task(project);
         storage
@@ -109,7 +110,7 @@ fn ac01_single_task_write_also_enqueues_event() {
             .await
             .unwrap();
         assert_eq!(n, 2);
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -119,7 +120,7 @@ fn ac02_ordered_effect_and_replay_survive_reopen() {
         let db = TestDb::new();
         let project = ProjectId::new();
         let c = consumer();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         storage
             .insert_project_with_tasks(project, &[task(project)])
             .await
@@ -135,8 +136,8 @@ fn ac02_ordered_effect_and_replay_survive_reopen() {
             ProcessOutcome::Applied
         );
         assert_eq!(storage.consumer_effect_count(&c).await.unwrap(), 1);
-        storage.close().await;
-        let storage = Storage::open(&db.path).await.unwrap();
+        storage.close().await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         assert_eq!(
             storage.process_event(&c, events[0].id).await.unwrap(),
             ProcessOutcome::AlreadyProcessed
@@ -147,7 +148,7 @@ fn ac02_ordered_effect_and_replay_survive_reopen() {
             ProcessOutcome::Applied
         );
         assert_eq!(storage.consumer_effect_count(&c).await.unwrap(), 2);
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -155,7 +156,7 @@ fn ac02_ordered_effect_and_replay_survive_reopen() {
 fn ac02_deduplication_is_per_consumer() {
     run(async {
         let db = TestDb::new();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         storage
             .insert_project_with_tasks(ProjectId::new(), &[])
             .await
@@ -173,7 +174,7 @@ fn ac02_deduplication_is_per_consumer() {
         );
         assert_eq!(storage.consumer_effect_count(&a).await.unwrap(), 1);
         assert_eq!(storage.consumer_effect_count(&b).await.unwrap(), 1);
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -181,7 +182,7 @@ fn ac02_deduplication_is_per_consumer() {
 fn ac02_failed_effect_does_not_advance_or_mark_processed() {
     run(async {
         let db = TestDb::new();
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         let project = ProjectId::new();
         let c = consumer();
         storage
@@ -206,7 +207,7 @@ fn ac02_failed_effect_does_not_advance_or_mark_processed() {
             storage.process_event(&c, events[0].id).await.unwrap(),
             ProcessOutcome::Applied
         );
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
 
@@ -247,12 +248,12 @@ fn migration_preserves_existing_m01_04_records() {
             .await
             .unwrap();
         pool.close().await;
-        let storage = Storage::open(&db.path).await.unwrap();
+        let storage = Storage::open_test(&db.path).await.unwrap();
         assert_eq!(
             storage.tasks_for_project(project).await.unwrap(),
             vec![item]
         );
         assert!(storage.events().await.unwrap().is_empty());
-        storage.close().await;
+        storage.close().await.unwrap();
     });
 }
