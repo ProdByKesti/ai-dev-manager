@@ -1,5 +1,11 @@
 //! Core-owned SQLite storage; migrations are embedded in the executable.
-use std::{error::Error, fmt, path::Path};
+use std::{
+    error::Error,
+    fmt,
+    fs::{File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
 use sqlx::{
     error::ErrorKind,
@@ -13,6 +19,7 @@ use crate::domain::{ProjectId, Task, TaskId, TaskState};
 #[derive(Debug)]
 pub enum StorageError {
     Constraint(sqlx::Error),
+    Ownership(String),
     Migration(MigrateError),
     Storage(sqlx::Error),
     Validation(String),
@@ -27,6 +34,7 @@ impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Constraint(e) => write!(f, "constraint violation: {e}"),
+            Self::Ownership(e) => write!(f, "database lock unavailable: {e}"),
             Self::Migration(e) => write!(f, "migration failed: {e}"),
             Self::Storage(e) => write!(f, "storage error: {e}"),
             Self::Validation(e) => write!(f, "invalid stored value: {e}"),
@@ -92,9 +100,84 @@ async fn append_event(
     Ok(())
 }
 
-/// Owns the pool; callers cannot access or change its connection settings.
+// Validate the open database file after acquiring its path lock, before SQLite
+// is started. Filesystem mutations by non-cooperating processes can still race
+// this check; this is not an OS isolation boundary.
+#[cfg(windows)]
+fn single_link(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks == 1)
+}
+
+#[cfg(unix)]
+fn single_link(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink() == 1)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn single_link(_: &File) -> io::Result<bool> {
+    Err(io::Error::other("unsupported database filesystem"))
+}
+
+// Keep the lock on uncertain shutdown, including cancellation and unwinding.
+// A leaked handle is released by the OS at process exit, rather than allowing
+// another core to acquire ownership while SQLx cleanup may still be pending.
+struct DatabaseGuard(Option<File>);
+
+impl DatabaseGuard {
+    fn acquire(path: &Path) -> io::Result<(PathBuf, Self)> {
+        let database = if path.exists() {
+            path.canonicalize()?
+        } else {
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "database filename required")
+            })?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            parent.canonicalize()?.join(name)
+        };
+        let mut lock_name = database.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(PathBuf::from(lock_name))?;
+        lock.try_lock().map_err(io::Error::other)?;
+        Ok((database, Self(Some(lock))))
+    }
+
+    fn release(&mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl Drop for DatabaseGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take() {
+            std::mem::forget(lock);
+        }
+    }
+}
+
+/// Owns the pool and exclusive database guard until confirmed pool shutdown.
+/// External callers cannot construct writable storage:
+/// ```compile_fail
+/// let _ = adm_core::storage::Storage::open(&todo!(), std::path::Path::new("core.sqlite"));
+/// ```
 pub struct Storage {
     pool: SqlitePool,
+    guard: DatabaseGuard,
 }
 
 /// Identifies one local consumer. Its progress is persisted independently.
@@ -156,9 +239,32 @@ fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageErr
 }
 
 impl Storage {
-    pub async fn open(path: &Path) -> Result<Self, StorageError> {
+    pub(crate) async fn open(
+        _core: &crate::process::CoreWriter,
+        path: &Path,
+    ) -> Result<Self, StorageError> {
+        let (database, mut guard) = DatabaseGuard::acquire(path)
+            .map_err(|error| StorageError::Ownership(error.to_string()))?;
+        // No SQLite work exists yet, so failures here can safely unlock.
+        let checked = (|| -> io::Result<()> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&database)?;
+            if !single_link(&file)? {
+                return Err(io::Error::other(
+                    "database hardlink aliases are unsupported",
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            guard.release();
+            return Err(StorageError::Ownership(error.to_string()));
+        }
         let options = SqliteConnectOptions::new()
-            .filename(path)
+            .filename(database)
             .create_if_missing(true)
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
@@ -166,9 +272,17 @@ impl Storage {
             .connect_with(options)
             .await
             .map_err(db_error)?;
-        let storage = Self { pool };
-        storage.migrate().await?;
+        let storage = Self { pool, guard };
+        if let Err(error) = storage.migrate().await {
+            storage.close().await?;
+            return Err(error);
+        }
         Ok(storage)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn open_test(path: &Path) -> Result<Self, StorageError> {
+        Self::open(&crate::process::test_writer(), path).await
     }
 
     pub async fn migrate(&self) -> Result<(), StorageError> {
@@ -178,8 +292,15 @@ impl Storage {
             .map_err(StorageError::Migration)
     }
 
-    pub async fn close(self) {
+    pub async fn close(mut self) -> Result<(), StorageError> {
+        // SQLx pool close discards individual connection-close errors. Close the
+        // only connection explicitly so ownership is released only after the
+        // SQLite worker confirms shutdown. Cancellation or an error retains it.
+        let connection = self.pool.acquire().await.map_err(db_error)?;
+        connection.close().await.map_err(db_error)?;
         self.pool.close().await;
+        self.guard.release();
+        Ok(())
     }
 
     /// Read events in persistent sequence order, including events not yet processed.
@@ -394,6 +515,7 @@ mod tests {
     impl Drop for TestDb {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.path.with_file_name("test.sqlite.lock"));
             let _ = std::fs::remove_dir(&self.dir);
         }
     }
@@ -417,25 +539,82 @@ mod tests {
     }
 
     #[test]
+    fn hardlink_aliases_are_rejected_before_sqlite_and_unlock() {
+        run(async {
+            let db = TestDb::new();
+            std::fs::write(&db.path, []).unwrap();
+            let alias = db.dir.join("alias.sqlite");
+            std::fs::hard_link(&db.path, &alias).unwrap();
+            assert!(matches!(
+                Storage::open_test(&db.path).await,
+                Err(StorageError::Ownership(_))
+            ));
+            assert!(matches!(
+                Storage::open_test(&alias).await,
+                Err(StorageError::Ownership(_))
+            ));
+            std::fs::remove_file(&alias).unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            storage.close().await.unwrap();
+            let _ = std::fs::remove_file(db.dir.join("alias.sqlite.lock"));
+        });
+    }
+
+    #[test]
+    fn exclusive_storage_blocks_second_writer_until_close() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert!(matches!(
+                Storage::open_test(&db.path).await,
+                Err(StorageError::Ownership(_))
+            ));
+            storage.close().await.unwrap();
+            let reopened = Storage::open_test(&db.path).await.unwrap();
+            reopened.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn cancelled_close_retains_guard() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            let connection = storage.pool.acquire().await.unwrap();
+            let mut close = Box::pin(storage.close());
+            use std::future::Future;
+            let waker = std::task::Waker::noop();
+            let mut context = std::task::Context::from_waker(waker);
+            assert!(close.as_mut().poll(&mut context).is_pending());
+            drop(close);
+            assert!(matches!(
+                Storage::open_test(&db.path).await,
+                Err(StorageError::Ownership(_))
+            ));
+            connection.close().await.unwrap();
+        });
+    }
+
+    #[test]
     fn ac01_migrate_reopen_and_preserve_records() {
         run(async {
             let db = TestDb::new();
             let project = ProjectId::new();
             let task = make_task(project);
-            let storage = Storage::open(&db.path).await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
             storage
                 .insert_project_with_tasks(project, std::slice::from_ref(&task))
                 .await
                 .unwrap();
             storage.migrate().await.unwrap();
-            storage.close().await;
-            let reopened = Storage::open(&db.path).await.unwrap();
+            storage.close().await.unwrap();
+            let reopened = Storage::open_test(&db.path).await.unwrap();
             assert_eq!(
                 reopened.tasks_for_project(project).await.unwrap(),
                 vec![task]
             );
             reopened.migrate().await.unwrap();
-            reopened.close().await;
+            reopened.close().await.unwrap();
         });
     }
 
@@ -445,7 +624,7 @@ mod tests {
             let db = TestDb::new();
             let project = ProjectId::new();
             let task = make_task(project);
-            let storage = Storage::open(&db.path).await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
             storage
                 .insert_project_with_tasks(project, std::slice::from_ref(&task))
                 .await
@@ -458,8 +637,8 @@ mod tests {
                 storage.insert_task(&task).await,
                 Err(StorageError::Constraint(_))
             ));
-            storage.close().await;
-            let storage = Storage::open(&db.path).await.unwrap();
+            storage.close().await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
             let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
                 .fetch_one(&storage.pool)
                 .await
@@ -469,7 +648,7 @@ mod tests {
                 storage.insert_task(&make_task(ProjectId::new())).await,
                 Err(StorageError::Constraint(_))
             ));
-            storage.close().await;
+            storage.close().await.unwrap();
         });
     }
 
@@ -479,7 +658,7 @@ mod tests {
             let db = TestDb::new();
             let project = ProjectId::new();
             let first = make_task(project);
-            let storage = Storage::open(&db.path).await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
             assert!(matches!(
                 storage
                     .insert_project_with_tasks(project, &[first.clone(), first])
@@ -493,7 +672,7 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 0);
             assert!(storage.tasks_for_project(project).await.unwrap().is_empty());
-            storage.close().await;
+            storage.close().await.unwrap();
         });
     }
 
@@ -503,7 +682,7 @@ mod tests {
             let db = TestDb::new();
             let project = ProjectId::new();
             let task = make_task(project);
-            let storage = Storage::open(&db.path).await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
             storage
                 .insert_project_with_tasks(project, std::slice::from_ref(&task))
                 .await
@@ -537,7 +716,7 @@ mod tests {
                 storage.tasks_for_project(project).await,
                 Err(StorageError::Validation(_))
             ));
-            storage.close().await;
+            storage.close().await.unwrap();
         });
     }
 }

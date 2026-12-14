@@ -1,4 +1,4 @@
-use adm_core::{domain::ProjectId, storage::Storage};
+use adm_core::domain::ProjectId;
 use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 use std::{
     io::{Read, Write},
@@ -24,16 +24,63 @@ impl Fixture {
     }
     fn seed(&self, n: usize) {
         runtime().block_on(async {
-            let storage = Storage::open(&self.db).await.unwrap();
-            for _ in 0..n {
-                storage
-                    .insert_project_with_tasks(ProjectId::new(), &[])
-                    .await
-                    .unwrap();
-            }
-            storage.close().await;
+            use sqlx::{
+                migrate::{Migration, MigrationType, Migrator},
+                SqlSafeStr,
+            };
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(
+                    SqliteConnectOptions::new()
+                        .filename(&self.db)
+                        .create_if_missing(true)
+                        .foreign_keys(true),
+                )
+                .await
+                .unwrap();
+            let migrations = Migrator::with_migrations(vec![
+                Migration::new(
+                    1,
+                    "foundation".into(),
+                    MigrationType::Simple,
+                    include_str!("../migrations/0001_foundation.sql").into_sql_str(),
+                    false,
+                ),
+                Migration::new(
+                    2,
+                    "event outbox".into(),
+                    MigrationType::Simple,
+                    include_str!("../migrations/0002_event_outbox.sql").into_sql_str(),
+                    false,
+                ),
+            ]);
+            migrations.run(&pool).await.unwrap();
+            pool.close().await;
+        });
+        for _ in 0..n {
+            self.inject_event_for_running_core();
+        }
+    }
+    // Inject a synthetic durable event from the test harness while the core owns
+    // the database. This is not a production writer or an IPC capability.
+    fn inject_event_for_running_core(&self) {
+        runtime().block_on(async {
+            let options = SqliteConnectOptions::new().filename(&self.db).foreign_keys(true);
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            let project = ProjectId::new().to_string();
+            let event = uuid::Uuid::new_v4().to_string();
+            let mut tx = db.begin().await.unwrap();
+            sqlx::query("INSERT INTO projects (id) VALUES (?)")
+                .bind(&project).execute(&mut *tx).await.unwrap();
+            let row = sqlx::query("INSERT INTO event_log (event_id, kind, subject_id) VALUES (?, 'project_created', ?)")
+                .bind(event).bind(project).execute(&mut *tx).await.unwrap();
+            sqlx::query("INSERT INTO outbox (event_sequence) VALUES (?)")
+                .bind(row.last_insert_rowid()).execute(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            db.close().await.unwrap();
         });
     }
+
     fn effects(&self) -> i64 {
         runtime().block_on(async {
             let options = SqliteConnectOptions::new().filename(&self.db).read_only(true);
@@ -147,7 +194,7 @@ fn independent_client_exit_does_not_stop_core_processing() {
             .unwrap(),
     );
     assert!(client.wait().success());
-    f.seed(1);
+    f.inject_event_for_running_core();
     until(|| f.effects() == 11);
     assert!(core.0.try_wait().unwrap().is_none());
     core.shutdown();
