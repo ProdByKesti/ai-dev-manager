@@ -80,6 +80,8 @@ macro_rules! domain_id {
 domain_id!(ProjectId);
 domain_id!(TaskId);
 domain_id!(RunId);
+// Opaque identifier only; it is not a credential or a credential resolver.
+domain_id!(CredentialReference);
 
 /// A task's lifecycle is independent of an individual execution outcome.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

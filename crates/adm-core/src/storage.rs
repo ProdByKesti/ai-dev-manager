@@ -14,7 +14,8 @@ use sqlx::{
     Row, SqlSafeStr, SqliteConnection, SqlitePool,
 };
 
-use crate::domain::{ProjectId, Task, TaskId, TaskState};
+use crate::domain::{CredentialReference, ProjectId, Task, TaskId, TaskState};
+use crate::settings::ApplicationSettings;
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -74,6 +75,13 @@ fn migrator() -> Migrator {
             "event outbox".into(),
             MigrationType::Simple,
             include_str!("../migrations/0002_event_outbox.sql").into_sql_str(),
+            false,
+        ),
+        Migration::new(
+            3,
+            "application settings".into(),
+            MigrationType::Simple,
+            include_str!("../migrations/0003_application_settings.sql").into_sql_str(),
             false,
         ),
     ])
@@ -197,6 +205,8 @@ impl ConsumerId {
 pub enum EventSubject {
     ProjectCreated(ProjectId),
     TaskCreated(TaskId),
+    SettingsUpdated,
+    CredentialReferenceUpdated,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -229,6 +239,10 @@ fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageErr
         "task_created" => EventSubject::TaskCreated(subject.parse().map_err(
             |e: crate::domain::ValidationError| StorageError::Validation(e.to_string()),
         )?),
+        "settings_updated" if subject == "application" => EventSubject::SettingsUpdated,
+        "credential_reference_updated" if subject == "application" => {
+            EventSubject::CredentialReferenceUpdated
+        }
         _ => return Err(StorageError::Validation("unknown event kind".into())),
     };
     Ok(StoredEvent {
@@ -239,6 +253,101 @@ fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageErr
 }
 
 impl Storage {
+    /// Returns only an opaque identifier, never credential material.
+    pub async fn credential_reference(&self) -> Result<Option<CredentialReference>, StorageError> {
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT reference_id FROM credential_reference WHERE singleton = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        value
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| StorageError::Validation("invalid credential reference".into()))
+            })
+            .transpose()
+    }
+
+    /// Replace or clear the opaque reference; validation precedes any writes.
+    pub async fn update_credential_reference(
+        &self,
+        input: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let reference: Option<CredentialReference> = input
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| StorageError::Validation("invalid credential reference".into()))
+            })
+            .transpose()?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let result: Result<(), StorageError> = async {
+            if let Some(reference) = reference {
+                sqlx::query("INSERT INTO credential_reference (singleton, reference_id) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET reference_id = excluded.reference_id")
+                    .bind(reference.to_string()).execute(&mut *tx).await.map_err(db_error)?;
+            } else {
+                sqlx::query("DELETE FROM credential_reference WHERE singleton = 1")
+                    .execute(&mut *tx).await.map_err(db_error)?;
+            }
+            append_event(&mut tx, "credential_reference_updated", "application".into()).await?;
+            Ok(())
+        }.await;
+        if let Err(cause) = result {
+            return match tx.rollback().await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            };
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
+    /// Missing settings use deterministic defaults; malformed persisted data fails closed.
+    pub async fn application_settings(&self) -> Result<ApplicationSettings, StorageError> {
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT settings_json FROM application_settings WHERE singleton = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        match json {
+            None => Ok(ApplicationSettings::default()),
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|_| StorageError::Validation("invalid application settings".into())),
+        }
+    }
+
+    /// Validate the complete untrusted input before touching persistent state.
+    pub async fn update_application_settings(&self, input: &str) -> Result<(), StorageError> {
+        let settings: ApplicationSettings = serde_json::from_str(input)
+            .map_err(|_| StorageError::Validation("invalid application settings".into()))?;
+        let json = serde_json::to_string(&settings)
+            .map_err(|_| StorageError::Validation("invalid application settings".into()))?;
+        let mut tx = self.pool.begin().await.map_err(db_error)?;
+        let result: Result<(), StorageError> = async {
+            sqlx::query("INSERT INTO application_settings (singleton, settings_json) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET settings_json = excluded.settings_json")
+                .bind(json)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            append_event(&mut tx, "settings_updated", "application".into()).await?;
+            Ok(())
+        }.await;
+        if let Err(cause) = result {
+            return match tx.rollback().await {
+                Ok(()) => Err(cause),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
+            };
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
     pub(crate) async fn open(
         _core: &crate::process::CoreWriter,
         path: &Path,
@@ -493,6 +602,7 @@ mod event_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{ApplicationLanguage, ApplicationMode};
     use std::path::PathBuf;
 
     struct TestDb {
@@ -536,6 +646,201 @@ mod tests {
             TaskState::Open,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn settings_ac01_defaults_round_trip_and_reopen() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(
+                storage.application_settings().await.unwrap(),
+                ApplicationSettings {
+                    mode: ApplicationMode::Standard,
+                    language: ApplicationLanguage::English,
+                }
+            );
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
+            let expected = ApplicationSettings {
+                mode: ApplicationMode::Expert,
+                language: ApplicationLanguage::German,
+            };
+            assert_eq!(storage.application_settings().await.unwrap(), expected);
+            let events = storage.events().await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].subject, EventSubject::SettingsUpdated);
+            let outbox: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(outbox, 1);
+            storage.close().await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(storage.application_settings().await.unwrap(), expected);
+            assert_eq!(storage.events().await.unwrap(), events);
+            storage.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn settings_ac02_reject_invalid_updates_without_changes() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
+            let expected = storage.application_settings().await.unwrap();
+            for input in [
+                r#"{"mode":"invalid","language":"english"}"#,
+                r#"{"mode":"standard","language":"invalid"}"#,
+                r#"{"mode":"standard"}"#,
+                r#"{"mode":"standard","language":"english","credential":"secret"}"#,
+                "not json",
+            ] {
+                assert!(matches!(
+                    storage.update_application_settings(input).await,
+                    Err(StorageError::Validation(_))
+                ));
+                assert_eq!(storage.application_settings().await.unwrap(), expected);
+            }
+            assert_eq!(storage.events().await.unwrap().len(), 1);
+            storage.close().await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(storage.application_settings().await.unwrap(), expected);
+            storage.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn settings_outbox_failure_rolls_back_state_and_event() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
+            let expected = storage.application_settings().await.unwrap();
+            sqlx::query("CREATE TRIGGER fail_settings_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
+                .execute(&storage.pool).await.unwrap();
+            assert!(storage
+                .update_application_settings(r#"{"mode":"standard","language":"english"}"#)
+                .await
+                .is_err());
+            assert_eq!(storage.application_settings().await.unwrap(), expected);
+            assert_eq!(storage.events().await.unwrap().len(), 1);
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+            storage.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn malformed_persisted_settings_are_not_silently_defaulted() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            sqlx::query(
+                "INSERT INTO application_settings (singleton, settings_json) VALUES (1, ?)",
+            )
+            .bind(r#"{"mode":"unknown","language":"english"}"#)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                storage.application_settings().await,
+                Err(StorageError::Validation(_))
+            ));
+            storage.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn credential_reference_absence_round_trip_invalid_update_and_clear() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(storage.credential_reference().await.unwrap(), None);
+            let reference = CredentialReference::new();
+            storage
+                .update_credential_reference(Some(&reference.to_string()))
+                .await
+                .unwrap();
+            for invalid in [
+                "not-a-uuid",
+                "00000000-0000-0000-0000-000000000000",
+                "secret material",
+            ] {
+                assert!(matches!(
+                    storage.update_credential_reference(Some(invalid)).await,
+                    Err(StorageError::Validation(_))
+                ));
+                assert_eq!(
+                    storage.credential_reference().await.unwrap(),
+                    Some(reference)
+                );
+            }
+            let events = storage.events().await.unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].subject, EventSubject::CredentialReferenceUpdated);
+            let subject: String =
+                sqlx::query_scalar("SELECT subject_id FROM event_log WHERE sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(subject, "application");
+            let outbox: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(outbox, 1);
+            storage.close().await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(
+                storage.credential_reference().await.unwrap(),
+                Some(reference)
+            );
+            storage.update_credential_reference(None).await.unwrap();
+            storage.close().await.unwrap();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            assert_eq!(storage.credential_reference().await.unwrap(), None);
+            storage.close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn credential_reference_outbox_failure_rolls_back() {
+        run(async {
+            let db = TestDb::new();
+            let storage = Storage::open_test(&db.path).await.unwrap();
+            let reference = CredentialReference::new();
+            storage
+                .update_credential_reference(Some(&reference.to_string()))
+                .await
+                .unwrap();
+            sqlx::query("CREATE TRIGGER fail_reference_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
+                .execute(&storage.pool).await.unwrap();
+            assert!(storage.update_credential_reference(None).await.is_err());
+            assert_eq!(
+                storage.credential_reference().await.unwrap(),
+                Some(reference)
+            );
+            assert_eq!(storage.events().await.unwrap().len(), 1);
+            storage.close().await.unwrap();
+        });
     }
 
     #[test]
