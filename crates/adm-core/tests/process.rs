@@ -53,6 +53,13 @@ impl Fixture {
                     include_str!("../migrations/0002_event_outbox.sql").into_sql_str(),
                     false,
                 ),
+                Migration::new(
+                    3,
+                    "application settings".into(),
+                    MigrationType::Simple,
+                    include_str!("../migrations/0003_application_settings.sql").into_sql_str(),
+                    false,
+                ),
             ]);
             migrations.run(&pool).await.unwrap();
             pool.close().await;
