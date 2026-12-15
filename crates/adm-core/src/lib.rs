@@ -2,6 +2,7 @@
 
 pub mod domain;
 pub mod ipc;
+pub mod settings;
 pub mod storage;
 
 /// Identifies the baseline process without claiming that services are running.

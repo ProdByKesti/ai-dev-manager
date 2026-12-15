@@ -5,6 +5,16 @@ The core owns local SQLite storage and persistent event processing. Run
 one `serve DATABASE` child. The argument-free command prints the foundation
 message and exits. No network control endpoint is provided.
 
+The core storage API keeps non-secret application preferences: interface mode
+(Standard by default) and application language (English by default). Updates
+replace the complete validated settings object and atomically append an event
+and outbox entry. Missing settings use defaults; invalid persisted settings are
+reported as errors. A separate optional opaque UUID credential reference is
+stored independently; it defaults to absent and is never included in events.
+It is not a credential store, resolver, authentication mechanism, account
+scope, access control or revocation mechanism; those belong to M02-04. These
+preferences are not yet wired to the desktop interface.
+
 The child locks the database before opening storage and sends readiness only
 after initialization. The supervisor waits up to five seconds for readiness;
 a missing or invalid signal, early exit, or timeout is reported as a startup
