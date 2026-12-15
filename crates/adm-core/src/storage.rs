@@ -240,7 +240,9 @@ fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageErr
             |e: crate::domain::ValidationError| StorageError::Validation(e.to_string()),
         )?),
         "settings_updated" if subject == "application" => EventSubject::SettingsUpdated,
-        "credential_reference_updated" if subject == "application" => EventSubject::CredentialReferenceUpdated,
+        "credential_reference_updated" if subject == "application" => {
+            EventSubject::CredentialReferenceUpdated
+        }
         _ => return Err(StorageError::Validation("unknown event kind".into())),
     };
     Ok(StoredEvent {
@@ -253,16 +255,32 @@ fn decode_event(row: &sqlx::sqlite::SqliteRow) -> Result<StoredEvent, StorageErr
 impl Storage {
     /// Returns only an opaque identifier, never credential material.
     pub async fn credential_reference(&self) -> Result<Option<CredentialReference>, StorageError> {
-        let value: Option<String> = sqlx::query_scalar(
-            "SELECT reference_id FROM credential_reference WHERE singleton = 1",
-        ).fetch_optional(&self.pool).await.map_err(db_error)?;
-        value.map(|value| value.parse().map_err(|_| StorageError::Validation("invalid credential reference".into()))).transpose()
+        let value: Option<String> =
+            sqlx::query_scalar("SELECT reference_id FROM credential_reference WHERE singleton = 1")
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        value
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| StorageError::Validation("invalid credential reference".into()))
+            })
+            .transpose()
     }
 
     /// Replace or clear the opaque reference; validation precedes any writes.
-    pub async fn update_credential_reference(&self, input: Option<&str>) -> Result<(), StorageError> {
-        let reference: Option<CredentialReference> = input.map(|value| value.parse()
-            .map_err(|_| StorageError::Validation("invalid credential reference".into()))).transpose()?;
+    pub async fn update_credential_reference(
+        &self,
+        input: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let reference: Option<CredentialReference> = input
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| StorageError::Validation("invalid credential reference".into()))
+            })
+            .transpose()?;
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let result: Result<(), StorageError> = async {
             if let Some(reference) = reference {
@@ -278,7 +296,10 @@ impl Storage {
         if let Err(cause) = result {
             return match tx.rollback().await {
                 Ok(()) => Err(cause),
-                Err(rollback) => Err(StorageError::Rollback { cause: Box::new(cause), rollback }),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
             };
         }
         tx.commit().await.map_err(db_error)
@@ -318,7 +339,10 @@ impl Storage {
         if let Err(cause) = result {
             return match tx.rollback().await {
                 Ok(()) => Err(cause),
-                Err(rollback) => Err(StorageError::Rollback { cause: Box::new(cause), rollback }),
+                Err(rollback) => Err(StorageError::Rollback {
+                    cause: Box::new(cause),
+                    rollback,
+                }),
             };
         }
         tx.commit().await.map_err(db_error)
@@ -629,17 +653,31 @@ mod tests {
         run(async {
             let db = TestDb::new();
             let storage = Storage::open_test(&db.path).await.unwrap();
-            assert_eq!(storage.application_settings().await.unwrap(), ApplicationSettings {
-                mode: ApplicationMode::Standard, language: ApplicationLanguage::English,
-            });
-            storage.update_application_settings(r#"{"mode":"expert","language":"german"}"#).await.unwrap();
-            let expected = ApplicationSettings { mode: ApplicationMode::Expert, language: ApplicationLanguage::German };
+            assert_eq!(
+                storage.application_settings().await.unwrap(),
+                ApplicationSettings {
+                    mode: ApplicationMode::Standard,
+                    language: ApplicationLanguage::English,
+                }
+            );
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
+            let expected = ApplicationSettings {
+                mode: ApplicationMode::Expert,
+                language: ApplicationLanguage::German,
+            };
             assert_eq!(storage.application_settings().await.unwrap(), expected);
             let events = storage.events().await.unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].subject, EventSubject::SettingsUpdated);
-            let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
-                .bind(events[0].sequence).fetch_one(&storage.pool).await.unwrap();
+            let outbox: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
             assert_eq!(outbox, 1);
             storage.close().await.unwrap();
             let storage = Storage::open_test(&db.path).await.unwrap();
@@ -654,7 +692,10 @@ mod tests {
         run(async {
             let db = TestDb::new();
             let storage = Storage::open_test(&db.path).await.unwrap();
-            storage.update_application_settings(r#"{"mode":"expert","language":"german"}"#).await.unwrap();
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
             let expected = storage.application_settings().await.unwrap();
             for input in [
                 r#"{"mode":"invalid","language":"english"}"#,
@@ -663,7 +704,10 @@ mod tests {
                 r#"{"mode":"standard","language":"english","credential":"secret"}"#,
                 "not json",
             ] {
-                assert!(matches!(storage.update_application_settings(input).await, Err(StorageError::Validation(_))));
+                assert!(matches!(
+                    storage.update_application_settings(input).await,
+                    Err(StorageError::Validation(_))
+                ));
                 assert_eq!(storage.application_settings().await.unwrap(), expected);
             }
             assert_eq!(storage.events().await.unwrap().len(), 1);
@@ -679,14 +723,23 @@ mod tests {
         run(async {
             let db = TestDb::new();
             let storage = Storage::open_test(&db.path).await.unwrap();
-            storage.update_application_settings(r#"{"mode":"expert","language":"german"}"#).await.unwrap();
+            storage
+                .update_application_settings(r#"{"mode":"expert","language":"german"}"#)
+                .await
+                .unwrap();
             let expected = storage.application_settings().await.unwrap();
             sqlx::query("CREATE TRIGGER fail_settings_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
                 .execute(&storage.pool).await.unwrap();
-            assert!(storage.update_application_settings(r#"{"mode":"standard","language":"english"}"#).await.is_err());
+            assert!(storage
+                .update_application_settings(r#"{"mode":"standard","language":"english"}"#)
+                .await
+                .is_err());
             assert_eq!(storage.application_settings().await.unwrap(), expected);
             assert_eq!(storage.events().await.unwrap().len(), 1);
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox").fetch_one(&storage.pool).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+                .fetch_one(&storage.pool)
+                .await
+                .unwrap();
             assert_eq!(count, 1);
             storage.close().await.unwrap();
         });
@@ -697,10 +750,17 @@ mod tests {
         run(async {
             let db = TestDb::new();
             let storage = Storage::open_test(&db.path).await.unwrap();
-            sqlx::query("INSERT INTO application_settings (singleton, settings_json) VALUES (1, ?)")
-                .bind(r#"{"mode":"unknown","language":"english"}"#)
-                .execute(&storage.pool).await.unwrap();
-            assert!(matches!(storage.application_settings().await, Err(StorageError::Validation(_))));
+            sqlx::query(
+                "INSERT INTO application_settings (singleton, settings_json) VALUES (1, ?)",
+            )
+            .bind(r#"{"mode":"unknown","language":"english"}"#)
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+            assert!(matches!(
+                storage.application_settings().await,
+                Err(StorageError::Validation(_))
+            ));
             storage.close().await.unwrap();
         });
     }
@@ -712,23 +772,47 @@ mod tests {
             let storage = Storage::open_test(&db.path).await.unwrap();
             assert_eq!(storage.credential_reference().await.unwrap(), None);
             let reference = CredentialReference::new();
-            storage.update_credential_reference(Some(&reference.to_string())).await.unwrap();
-            for invalid in ["not-a-uuid", "00000000-0000-0000-0000-000000000000", "secret material"] {
-                assert!(matches!(storage.update_credential_reference(Some(invalid)).await, Err(StorageError::Validation(_))));
-                assert_eq!(storage.credential_reference().await.unwrap(), Some(reference));
+            storage
+                .update_credential_reference(Some(&reference.to_string()))
+                .await
+                .unwrap();
+            for invalid in [
+                "not-a-uuid",
+                "00000000-0000-0000-0000-000000000000",
+                "secret material",
+            ] {
+                assert!(matches!(
+                    storage.update_credential_reference(Some(invalid)).await,
+                    Err(StorageError::Validation(_))
+                ));
+                assert_eq!(
+                    storage.credential_reference().await.unwrap(),
+                    Some(reference)
+                );
             }
             let events = storage.events().await.unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].subject, EventSubject::CredentialReferenceUpdated);
-            let subject: String = sqlx::query_scalar("SELECT subject_id FROM event_log WHERE sequence = ?")
-                .bind(events[0].sequence).fetch_one(&storage.pool).await.unwrap();
+            let subject: String =
+                sqlx::query_scalar("SELECT subject_id FROM event_log WHERE sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
             assert_eq!(subject, "application");
-            let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
-                .bind(events[0].sequence).fetch_one(&storage.pool).await.unwrap();
+            let outbox: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE event_sequence = ?")
+                    .bind(events[0].sequence)
+                    .fetch_one(&storage.pool)
+                    .await
+                    .unwrap();
             assert_eq!(outbox, 1);
             storage.close().await.unwrap();
             let storage = Storage::open_test(&db.path).await.unwrap();
-            assert_eq!(storage.credential_reference().await.unwrap(), Some(reference));
+            assert_eq!(
+                storage.credential_reference().await.unwrap(),
+                Some(reference)
+            );
             storage.update_credential_reference(None).await.unwrap();
             storage.close().await.unwrap();
             let storage = Storage::open_test(&db.path).await.unwrap();
@@ -743,11 +827,17 @@ mod tests {
             let db = TestDb::new();
             let storage = Storage::open_test(&db.path).await.unwrap();
             let reference = CredentialReference::new();
-            storage.update_credential_reference(Some(&reference.to_string())).await.unwrap();
+            storage
+                .update_credential_reference(Some(&reference.to_string()))
+                .await
+                .unwrap();
             sqlx::query("CREATE TRIGGER fail_reference_outbox BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END")
                 .execute(&storage.pool).await.unwrap();
             assert!(storage.update_credential_reference(None).await.is_err());
-            assert_eq!(storage.credential_reference().await.unwrap(), Some(reference));
+            assert_eq!(
+                storage.credential_reference().await.unwrap(),
+                Some(reference)
+            );
             assert_eq!(storage.events().await.unwrap().len(), 1);
             storage.close().await.unwrap();
         });

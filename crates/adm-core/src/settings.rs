@@ -26,6 +26,9 @@ pub struct ApplicationSettings {
 
 impl Default for ApplicationSettings {
     fn default() -> Self {
-        Self { mode: ApplicationMode::Standard, language: ApplicationLanguage::English }
+        Self {
+            mode: ApplicationMode::Standard,
+            language: ApplicationLanguage::English,
+        }
     }
 }
